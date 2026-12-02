@@ -1,3 +1,5 @@
+![Antigravity Harness Shift Banner](./assets/social-banner.png)
+
 # Antigravity Harness Shift
 
 **Make Google Antigravity think, plan, edit, verify, and communicate like Claude Code, OpenAI Codex CLI, Cursor Agent, Aider, Devin/SWE-Agent — or any other coding harness — on demand.**
@@ -29,6 +31,19 @@ Most "act like X" prompts fail after 5 tool calls because they only imitate **su
 3. **Host-Model Counterweights & Runtime Reinforcement** — explicitly suppressing native defaults that clash with the target harness, backed by optional Antigravity lifecycle hooks (`PreInvocation`, `PostToolUse`, `Stop`) so the active harness **never drifts** over 30+ turn trajectories.
 
 Read the deep dive in [skills/harness-shift/references/first-principles.md](./skills/harness-shift/references/first-principles.md) and [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md).
+
+---
+
+## When to Use Which Harness (Quick Triggers)
+
+| Situation | Prompt to Antigravity | What Changes Under the Hood |
+| :--- | :--- | :--- |
+| **Risky architecture / refactor** | *"Think like Claude Code in Plan Mode"* | Reads `CLAUDE.md`/`AGENTS.md`, delegates broad scans to `research` subagent, stays strictly read-only until you approve the plan |
+| **Fast bugfix / test-green sprint** | *"Switch to Codex CLI mode"* | Fast `rg` + `git status` sweep, silent edit → test → fix loop until exit code 0, ultra-terse diff + verification report |
+| **Hard or flaky bug** | *"Act like Devin"* | Checks CI workflows, writes a **failing automated repro test before touching production code**, delivers a PR-ready root-cause handoff |
+| **Multi-file IDE refactor** | *"Use Cursor Agent mode"* | Honors `.cursor/rules/*.mdc`, greps every call site first, runs static diagnostics (`tsc`/`ruff`/`pyright`/`eslint`) after every edit wave |
+| **Clean atomic git history** | *"Use Aider mode"* | Builds a compact Repo Map, enforces **Architect → Editor** separation, lints + tests, proposes a repo-styled atomic commit message |
+| **Anything else** | *"Think like OpenCode / Cline / Windsurf"* | Synthesizes a 7-Axis Harness DNA profile + compact anti-drift kernel on the fly |
 
 ---
 
@@ -141,6 +156,12 @@ Zero external dependencies — just Python 3.9+:
 ```bash
 python3 -m unittest discover -s tests -v
 ```
+
+---
+
+## Contributing
+
+Want to add a new harness playbook (OpenCode, Cline, Roo Code, Windsurf Cascade, Goose, Kiro, or your own team workflow)? See [CONTRIBUTING.md](./CONTRIBUTING.md) or vote/comment on [Issue #1](https://github.com/AllyNav/antigravity-harness-shift/issues/1).
 
 ---
 

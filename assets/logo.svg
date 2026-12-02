@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Harness Shift Logo">
+  <defs>
+    <linearGradient id="hs-bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1E293B"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <linearGradient id="hs-accent" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="50%" stop-color="#818CF8"/>
+      <stop offset="100%" stop-color="#C084FC"/>
+    </linearGradient>
+  </defs>
+  <!-- 10% empty margin baked in: frame sits at 14..114 -->
+  <rect x="14" y="14" width="100" height="100" rx="24" fill="url(#hs-bg)" stroke="#475569" stroke-width="2.5"/>
+  <!-- Outer cognitive loop ring -->
+  <path d="M 42 46 A 26 26 0 0 1 86 46" fill="none" stroke="url(#hs-accent)" stroke-width="5.5" stroke-linecap="round"/>
+  <polygon points="89,37 92,50 79,48" fill="#C084FC"/>
+  <path d="M 86 82 A 26 26 0 0 1 42 82" fill="none" stroke="url(#hs-accent)" stroke-width="5.5" stroke-linecap="round"/>
+  <polygon points="39,91 36,78 49,80" fill="#38BDF8"/>
+  <!-- Central switch / harness node -->
+  <circle cx="64" cy="64" r="14" fill="#0F172A" stroke="#F8FAFC" stroke-width="3.5"/>
+  <circle cx="64" cy="64" r="5" fill="#38BDF8"/>
+  <!-- Mode nodes -->
+  <circle cx="38" cy="64" r="4" fill="#94A3B8"/>
+  <circle cx="90" cy="64" r="4" fill="#94A3B8"/>
+</svg>

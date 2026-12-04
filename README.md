@@ -103,6 +103,10 @@ Once installed, Antigravity stays **100% native by default** (zero prompt overhe
   - *"Switch to Codex CLI mode and implement pagination on `/api/orders`."*
   - *"Use Aider mode (architect first, then editor) to refactor the billing service."*
   - *"Act like Devin — write a failing repro test for issue #42 before touching app code."*
+- **Switch mid-task between harnesses (stateful handoff):**
+  - *"Now transition from Claude Code to Codex CLI mode to apply the patch and iterate on tests."*
+- **Phase-Adaptive Meta-Routing (autonomous pipeline):**
+  - *"Use adaptive harness mode (`claude-code` explore -> `codex-cli` implement -> `devin-swe` repro-first recovery)."*
 - **Toggle read-only Plan Mode:**
   - *"Enter Plan Mode — don't edit any files yet, just design the migration."*
   - *"Exit Plan Mode and execute the plan."*
@@ -119,7 +123,9 @@ You can also inspect or toggle state directly from any terminal:
 
 ```bash
 python3 skills/harness-shift/scripts/harness_cli.py list
-python3 skills/harness-shift/scripts/harness_cli.py set codex-cli --workspace .
+python3 skills/harness-shift/scripts/harness_cli.py set claude-code --workspace .
+python3 skills/harness-shift/scripts/harness_cli.py transition codex-cli --reason "Switch to fast patch loop" --workspace .
+python3 skills/harness-shift/scripts/harness_cli.py adaptive on --pipeline claude-code,codex-cli,devin-swe --workspace .
 python3 skills/harness-shift/scripts/harness_cli.py plan on --workspace .
 python3 skills/harness-shift/scripts/harness_cli.py status --workspace .
 python3 skills/harness-shift/scripts/harness_cli.py reset --workspace .
@@ -146,6 +152,16 @@ When installed as a plugin (`--plugin`), `hooks.json` activates three lightweigh
    - **Loop-safe by design:** checks `continuationActive`, `terminationReason`, and `fullyIdle` so it can never trigger an infinite loop.
 4. **Optional Hard Plan Mode Guard (`hooks/pre_tool_use.py`)**:
    - Shipped **disabled by default** (`"enabled": false` in `hooks.json`) so it never interferes with Antigravity's native tool permission prompts. Enable it only if you want programmatic blocking of `write_file`/`edit_file`/mutating shell calls while Plan Mode is ON.
+
+---
+
+## Research Paper & Google Colab Validation
+
+Harness Shift ships with a controlled 6-condition ablation framework (`C0_native` through `C5_adaptive`) and a two-column LaTeX research manuscript:
+
+- **Google Colab Notebook:** [`eval/colab_eval.ipynb`](./eval/colab_eval.ipynb) — [Open in Google Colab](https://colab.research.google.com/github/AllyNav/antigravity-harness-shift/blob/main/eval/colab_eval.ipynb) (supports Gemini API and local `vLLM` on Colab GPU credits).
+- **Benchmark Runner:** [`eval/run_benchmark.py`](./eval/run_benchmark.py) — generates JSONL trajectories, summary metrics (Pass@1, Read-Before-Write, Verify-Before-Stop, Diff Ratio, Drift $\Delta$), and `table_ablation.tex`.
+- **LaTeX Paper:** [`paper/main.tex`](./paper/main.tex) — Overleaf- and arXiv-ready manuscript wired directly to `paper/results/table_ablation.tex` and `fig_ablation.pdf`.
 
 ---
 

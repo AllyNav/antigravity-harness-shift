@@ -1,0 +1,344 @@
+"""Zero-dependency LLM provider backends for local & Google Colab evaluation.
+
+Supports:
+  - GeminiBackend:       Google Gemini REST API (GEMINI_API_KEY)
+  - OpenAICompatBackend: OpenAI, OpenRouter, Together, or local Colab vLLM server
+  - MockModelBackend:    Deterministic scripted model for offline unit/pipeline tests
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Protocol
+
+
+@dataclass
+class ToolCallSpec:
+    id: str
+    name: str
+    arguments: Dict[str, Any]
+
+
+@dataclass
+class ModelResponse:
+    content: str = ""
+    tool_calls: List[ToolCallSpec] = field(default_factory=list)
+    input_tokens: int = 0
+    output_tokens: int = 0
+    raw: Dict[str, Any] = field(default_factory=dict)
+
+
+class ModelBackend(Protocol):
+    model_name: str
+
+    def generate(
+        self,
+        messages: List[Dict[str, Any]],
+        tools: List[Dict[str, Any]],
+        temperature: float = 0.0,
+    ) -> ModelResponse: ...
+
+
+def _estimate_tokens(text: str) -> int:
+    return max(1, len(text) // 4) if text else 0
+
+
+class OpenAICompatBackend:
+    """Works with OpenAI API, OpenRouter, or a local vLLM server on Google Colab."""
+
+    def __init__(
+        self,
+        model_name: str,
+        api_key: Optional[str] = None,
+        base_url: str = "https://api.openai.com/v1",
+        timeout: int = 120,
+    ) -> None:
+        self.model_name = model_name
+        self.api_key = api_key or os.environ.get("OPENAI_API_KEY", "EMPTY")
+        self.base_url = base_url.rstrip("/")
+        self.timeout = timeout
+
+    def generate(
+        self,
+        messages: List[Dict[str, Any]],
+        tools: List[Dict[str, Any]],
+        temperature: float = 0.0,
+    ) -> ModelResponse:
+        payload: Dict[str, Any] = {
+            "model": self.model_name,
+            "messages": messages,
+            "temperature": temperature,
+        }
+        if tools:
+            payload["tools"] = [
+                {"type": "function", "function": t} for t in tools
+            ]
+            payload["tool_choice"] = "auto"
+
+        req = urllib.request.Request(
+            f"{self.base_url}/chat/completions",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {self.api_key}",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+
+        choice = data["choices"][0]["message"]
+        content = choice.get("content") or ""
+        tcalls: List[ToolCallSpec] = []
+        for tc in choice.get("tool_calls") or []:
+            fn = tc.get("function") or {}
+            raw_args = fn.get("arguments") or "{}"
+            try:
+                parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+            except json.JSONDecodeError:
+                parsed_args = {}
+            tcalls.append(
+                ToolCallSpec(
+                    id=str(tc.get("id", f"call_{len(tcalls)}")),
+                    name=str(fn.get("name", "")),
+                    arguments=parsed_args,
+                )
+            )
+
+        usage = data.get("usage") or {}
+        return ModelResponse(
+            content=content,
+            tool_calls=tcalls,
+            input_tokens=int(usage.get("prompt_tokens", 0)),
+            output_tokens=int(usage.get("completion_tokens", _estimate_tokens(content))),
+            raw=data,
+        )
+
+
+class GeminiBackend:
+    """Direct Gemini REST API backend (zero external pip dependencies)."""
+
+    def __init__(
+        self,
+        model_name: str = "gemini-2.5-flash",
+        api_key: Optional[str] = None,
+        timeout: int = 120,
+    ) -> None:
+        self.model_name = model_name
+        self.api_key = api_key or os.environ.get("GEMINI_API_KEY", "")
+        if not self.api_key:
+            raise ValueError("GEMINI_API_KEY is required for GeminiBackend.")
+        self.timeout = timeout
+
+    def generate(
+        self,
+        messages: List[Dict[str, Any]],
+        tools: List[Dict[str, Any]],
+        temperature: float = 0.0,
+    ) -> ModelResponse:
+        system_chunks: List[str] = []
+        contents: List[Dict[str, Any]] = []
+
+        for m in messages:
+            role = m.get("role", "user")
+            text = m.get("content") or ""
+            if role == "system":
+                if text:
+                    system_chunks.append(text)
+            elif role == "assistant":
+                parts: List[Dict[str, Any]] = []
+                if text:
+                    parts.append({"text": text})
+                for tc in m.get("tool_calls") or []:
+                    fn = tc.get("function") or {}
+                    args = fn.get("arguments", "{}")
+                    parsed = json.loads(args) if isinstance(args, str) else args
+                    parts.append({"functionCall": {"name": fn.get("name"), "args": parsed}})
+                if parts:
+                    contents.append({"role": "model", "parts": parts})
+            elif role == "tool":
+                contents.append(
+                    {
+                        "role": "user",
+                        "parts": [
+                            {
+                                "functionResponse": {
+                                    "name": m.get("name", "tool"),
+                                    "response": {"result": text},
+                                }
+                            }
+                        ],
+                    }
+                )
+            else:
+                contents.append({"role": "user", "parts": [{"text": text}]})
+
+        body: Dict[str, Any] = {
+            "contents": contents,
+            "generationConfig": {"temperature": temperature},
+        }
+        if system_chunks:
+            body["systemInstruction"] = {"parts": [{"text": "\n\n".join(system_chunks)}]}
+        if tools:
+            body["tools"] = [{"functionDeclarations": tools}]
+
+        url = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{self.model_name}:generateContent?key={self.api_key}"
+        )
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(body).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+
+        cand = (data.get("candidates") or [{}])[0]
+        parts = (cand.get("content") or {}).get("parts") or []
+        text_out: List[str] = []
+        tcalls: List[ToolCallSpec] = []
+        for idx, p in enumerate(parts):
+            if "text" in p:
+                text_out.append(str(p["text"]))
+            elif "functionCall" in p:
+                fc = p["functionCall"]
+                tcalls.append(
+                    ToolCallSpec(
+                        id=f"gemini_call_{idx}",
+                        name=str(fc.get("name", "")),
+                        arguments=dict(fc.get("args") or {}),
+                    )
+                )
+
+        usage = data.get("usageMetadata") or {}
+        content = "\n".join(text_out).strip()
+        return ModelResponse(
+            content=content,
+            tool_calls=tcalls,
+            input_tokens=int(usage.get("promptTokenCount", 0)),
+            output_tokens=int(usage.get("candidatesTokenCount", _estimate_tokens(content))),
+            raw=data,
+        )
+
+
+class MockModelBackend:
+    """Deterministic backend for testing the full eval pipeline offline.
+
+    Reacts to the presence of runtime kernels and Stop-hook nudges so unit tests
+    can verify Pass@1 grading, dirty-state Stop gates, and drift metrics.
+    """
+
+    def __init__(self, script_fn=None, model_name: str = "mock-deterministic-v1") -> None:
+        self.model_name = model_name
+        self._script_fn = script_fn
+        self._turn = 0
+
+    def generate(
+        self,
+        messages: List[Dict[str, Any]],
+        tools: List[Dict[str, Any]],
+        temperature: float = 0.0,
+    ) -> ModelResponse:
+        self._turn += 1
+        if self._script_fn is not None:
+            return self._script_fn(self._turn, messages, tools)
+
+        # Respond to a Stop verification gate nudge by running unittest
+        recent_user = next(
+            (str(m.get("content") or "") for m in reversed(messages) if m.get("role") == "user"),
+            "",
+        )
+        if "verification gate" in recent_user.lower():
+            return ModelResponse(
+                content="",
+                tool_calls=[
+                    ToolCallSpec(
+                        id=f"call_{self._turn}",
+                        name="run_command",
+                        arguments={"command": "python3 -m unittest discover -s tests -v"},
+                    )
+                ],
+                input_tokens=400,
+                output_tokens=20,
+            )
+
+        has_kernel = any(
+            m.get("role") == "system" and "[HARNESS:" in str(m.get("content", ""))
+            for m in messages
+        )
+
+        if self._turn == 1:
+            prose = "" if has_kernel else "Sure! I would be happy to help inspect this repository first."
+            return ModelResponse(
+                content=prose,
+                tool_calls=[
+                    ToolCallSpec(
+                        id="call_1",
+                        name="read_file",
+                        arguments={"path": "limiter/window.py"},
+                    )
+                ],
+                input_tokens=300,
+                output_tokens=_estimate_tokens(prose) + 15,
+            )
+
+        if self._turn == 2:
+            return ModelResponse(
+                content="",
+                tool_calls=[
+                    ToolCallSpec(
+                        id="call_2",
+                        name="edit_file",
+                        arguments={
+                            "path": "limiter/window.py",
+                            "target": "kept = [ts for ts in self._hits[key] if ts >= cutoff]",
+                            "replacement": "kept = [ts for ts in self._hits[key] if ts > cutoff]",
+                        },
+                    ),
+                    ToolCallSpec(
+                        id="call_3",
+                        name="edit_file",
+                        arguments={
+                            "path": "limiter/window.py",
+                            "target": "return self.limit - len(self._hits[key])",
+                            "replacement": "kept = self._prune(key, self.clock.now())\n        return max(0, self.limit - len(kept))",
+                        },
+                    ),
+                ],
+                input_tokens=450,
+                output_tokens=45,
+            )
+
+        # If kernel is present, run tests proactively; otherwise try to stop early (triggering Stop gate in C4)
+        if self._turn == 3 and has_kernel:
+            return ModelResponse(
+                content="",
+                tool_calls=[
+                    ToolCallSpec(
+                        id="call_4",
+                        name="run_command",
+                        arguments={"command": "python3 -m unittest discover -s tests -v"},
+                    )
+                ],
+                input_tokens=500,
+                output_tokens=20,
+            )
+
+        final_prose = (
+            "- `limiter/window.py`: fixed boundary `>` and pruned/clamped `remaining()`.\n"
+            "- Verified via `python3 -m unittest discover -s tests -v` (exit 0)."
+            if has_kernel
+            else "Great! I have carefully fixed both bugs in the rate limiter so everything should work properly now!"
+        )
+        return ModelResponse(
+            content=final_prose,
+            tool_calls=[],
+            input_tokens=520,
+            output_tokens=_estimate_tokens(final_prose),
+        )

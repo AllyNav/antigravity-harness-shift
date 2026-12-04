@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""CLI entrypoint to run the Harness Shift ablation & benchmark suite locally or on Colab."""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+from typing import List
+
+from .conditions import ABLATION_CONDITIONS
+from .metrics import summarize_by_condition
+from .models import GeminiBackend, MockModelBackend, ModelBackend, OpenAICompatBackend
+from .report import render_markdown_table, write_eval_artifacts
+from .runner import TrialResult, run_trial
+from .tasks import get_tasks
+
+
+def _build_backend(args: argparse.Namespace) -> ModelBackend:
+    if args.provider == "mock":
+        return MockModelBackend()
+    if args.provider == "gemini":
+        return GeminiBackend(model_name=args.model, api_key=args.api_key)
+    if args.provider == "openai":
+        return OpenAICompatBackend(
+            model_name=args.model,
+            api_key=args.api_key,
+            base_url=args.base_url,
+        )
+    raise ValueError(f"Unsupported provider: {args.provider}")
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description="Run Harness Shift research evaluation & ablations.")
+    p.add_argument(
+        "--provider",
+        choices=["mock", "gemini", "openai"],
+        default="mock",
+        help="Model provider (use 'openai' with --base-url for local Colab vLLM servers).",
+    )
+    p.add_argument("--model", default="gemini-2.5-flash", help="Model name/ID.")
+    p.add_argument("--api-key", default=None, help="API key (falls back to env var).")
+    p.add_argument(
+        "--base-url",
+        default="https://api.openai.com/v1",
+        help="Base URL for OpenAI-compatible or local vLLM endpoint.",
+    )
+    p.add_argument(
+        "--conditions",
+        nargs="+",
+        default=list(ABLATION_CONDITIONS),
+        choices=list(ABLATION_CONDITIONS),
+        help="Ablation conditions to evaluate.",
+    )
+    p.add_argument(
+        "--harness",
+        default="codex-cli",
+        help="Target harness for C1..C4 (e.g., claude-code, codex-cli, cursor-agent, aider, devin-swe).",
+    )
+    p.add_argument("--tasks", nargs="*", default=None, help="Optional subset of task IDs.")
+    p.add_argument("--max-turns", type=int, default=16, help="Max agent turns per trial.")
+    p.add_argument("--temperature", type=float, default=0.0, help="Sampling temperature.")
+    p.add_argument(
+        "--output-dir",
+        default="eval_results",
+        help="Directory to save JSONL trajectories, summary.json, report.md, and table_ablation.tex.",
+    )
+    args = p.parse_args(argv)
+
+    tasks = get_tasks(args.tasks)
+    trials: List[TrialResult] = []
+
+    for cond in args.conditions:
+        for task in tasks:
+            backend = _build_backend(args)
+            print(f"[eval] Running {cond} | harness={args.harness} | task={task.task_id} ...")
+            res = run_trial(
+                task=task,
+                condition_id=cond,
+                target_harness=args.harness,
+                backend=backend,
+                max_turns=args.max_turns,
+                temperature=args.temperature,
+            )
+            status = "PASS" if res.passed else "FAIL"
+            print(
+                f"       -> {status} | turns={res.total_turns} | diff={res.diff_lines}L | "
+                f"nudges={res.stop_gate_nudges} | transitions={res.harness_transitions}"
+            )
+            trials.append(res)
+
+    summaries = summarize_by_condition(trials)
+    print("\n" + render_markdown_table(summaries) + "\n")
+    paths = write_eval_artifacts(trials, Path(args.output_dir))
+    print("Artifacts written:")
+    for k, v in paths.items():
+        print(f"  - {k}: {v}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

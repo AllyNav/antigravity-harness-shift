@@ -71,7 +71,16 @@ ALIASES: Dict[str, str] = {
     "none": "native",
     "antigravity": "native",
     "agy": "native",
+    "auto": "adaptive",
+    "phase-pipeline": "adaptive",
+    "auto-route": "adaptive",
 }
+
+DEFAULT_ADAPTIVE_PIPELINE: Tuple[str, str, str] = (
+    "claude-code",
+    "codex-cli",
+    "devin-swe",
+)
 
 VERIFY_CMD_PATTERNS: Tuple[re.Pattern[str], ...] = tuple(
     re.compile(pat, re.IGNORECASE)
@@ -314,17 +323,17 @@ def resolve_harness_spec(
     return None
 
 
-def resolve_active_binding(
+def resolve_active_binding_with_ref(
     state: Dict[str, Any],
     conversation_id: Optional[str] = None,
     workspace_paths: Optional[List[str]] = None,
     cwd: Optional[str] = None,
-) -> Dict[str, Any]:
-    """Resolve active harness binding with precedence: conversation > workspace > global > native."""
+) -> Tuple[Dict[str, Any], str, Optional[str]]:
+    """Resolve active binding plus its mutable location (scope_type, scope_key)."""
     if conversation_id:
         conv = state.get("conversations", {}).get(conversation_id)
         if isinstance(conv, dict) and conv.get("harness"):
-            return conv
+            return conv, "conversation", conversation_id
 
     ws_candidates: List[str] = []
     if cwd:
@@ -339,32 +348,146 @@ def resolve_active_binding(
     workspaces = state.get("workspaces", {})
     for candidate in ws_candidates:
         if candidate in workspaces and isinstance(workspaces[candidate], dict):
-            return workspaces[candidate]
+            return workspaces[candidate], "workspace", candidate
         # Walk up ancestor directories so subdirectories inherit repo-root harness bindings
         p = Path(candidate)
         for parent in p.parents:
             p_str = str(parent)
             if p_str in workspaces and isinstance(workspaces[p_str], dict):
-                return workspaces[p_str]
+                return workspaces[p_str], "workspace", p_str
 
     glob = state.get("global")
     if isinstance(glob, dict) and glob.get("harness"):
-        return glob
+        return glob, "global", "global"
 
-    return {"harness": "native", "plan_mode": False, "updated_at": 0}
+    return {"harness": "native", "plan_mode": False, "updated_at": 0}, "none", None
+
+
+def resolve_active_binding(
+    state: Dict[str, Any],
+    conversation_id: Optional[str] = None,
+    workspace_paths: Optional[List[str]] = None,
+    cwd: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Resolve active harness binding with precedence: conversation > workspace > global > native."""
+    binding, _, _ = resolve_active_binding_with_ref(
+        state,
+        conversation_id=conversation_id,
+        workspace_paths=workspace_paths,
+        cwd=cwd,
+    )
+    return binding
+
+
+def write_binding_to_state(
+    state: Dict[str, Any],
+    scope: str,
+    scope_key: Optional[str],
+    binding: Dict[str, Any],
+) -> None:
+    """Persist an updated binding dictionary back into the appropriate scope slot."""
+    if scope == "conversation" and scope_key:
+        state.setdefault("conversations", {})[scope_key] = binding
+    elif scope == "workspace" and scope_key:
+        state.setdefault("workspaces", {})[scope_key] = binding
+    elif scope == "global":
+        state["global"] = binding
+
+
+def ensure_telemetry_entry(state: Dict[str, Any], tkey: str) -> Dict[str, Any]:
+    """Return (and initialize if missing) the mutable telemetry entry for tkey."""
+    telemetry = state.setdefault("telemetry", {})
+    entry = telemetry.get(tkey)
+    if not isinstance(entry, dict):
+        entry = {
+            "dirty_since_verify": False,
+            "modified_files": [],
+            "last_verify_cmd": "",
+            "consecutive_verify_failures": 0,
+            "transitions": [],
+            "updated_at": 0,
+        }
+        telemetry[tkey] = entry
+    entry.setdefault("consecutive_verify_failures", 0)
+    entry.setdefault("transitions", [])
+    entry.setdefault("modified_files", [])
+    entry.setdefault("dirty_since_verify", False)
+    return entry
+
+
+def record_transition(
+    state: Dict[str, Any],
+    binding: Dict[str, Any],
+    tkey: str,
+    from_harness: str,
+    to_harness: str,
+    reason: str,
+) -> Dict[str, Any]:
+    """Record a stateful Harness A -> Harness B mid-trajectory transition."""
+    ts = now_ts()
+    handoff = {
+        "from_harness": from_harness,
+        "to_harness": to_harness,
+        "reason": reason,
+        "ts": ts,
+    }
+    binding["previous_harness"] = from_harness
+    binding["harness"] = to_harness
+    binding["pending_handoff"] = handoff
+    binding["updated_at"] = ts
+
+    entry = ensure_telemetry_entry(state, tkey)
+    transitions = list(entry.get("transitions", []))
+    transitions.append(handoff)
+    entry["transitions"] = transitions[-20:]
+    entry["updated_at"] = ts
+    return handoff
+
+
+def format_handoff_boundary(
+    handoff: Dict[str, Any],
+    telemetry_entry: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Render a one-shot Context Handoff Boundary injected on the next PreInvocation."""
+    src = handoff.get("from_harness", "previous")
+    dst = handoff.get("to_harness", "next")
+    reason = handoff.get("reason", "Mid-trajectory harness switch")
+    files = (telemetry_entry or {}).get("modified_files") or []
+    dirty = bool((telemetry_entry or {}).get("dirty_since_verify", False))
+    files_str = ", ".join(Path(f).name for f in files[-5:]) if files else "none"
+    verify_str = "DIRTY (unverified edits pending)" if dirty else "CLEAN"
+    return (
+        f"[HARNESS TRANSITION: {src} -> {dst}] Reason: {reason}. "
+        f"Flush conflicting style, pacing, and verbosity habits from `{src}` and adopt `{dst}` immediately. "
+        f"Carried session state — modified_files: [{files_str}], verify_state: {verify_str}."
+    )
 
 
 def build_runtime_injection(
-    binding: Dict[str, Any], state: Dict[str, Any]
+    binding: Dict[str, Any],
+    state: Dict[str, Any],
+    telemetry_entry: Optional[Dict[str, Any]] = None,
 ) -> Optional[str]:
     """Build compact anti-drift system message for PreInvocation, or None if native."""
     hid = normalize_id(str(binding.get("harness", "native")))
     plan_mode = bool(binding.get("plan_mode", False))
+    handoff = binding.get("pending_handoff")
 
-    if hid == "native" and not plan_mode:
+    if hid == "native" and not plan_mode and not isinstance(handoff, dict):
         return None
 
     parts: List[str] = []
+    if isinstance(handoff, dict):
+        parts.append(format_handoff_boundary(handoff, telemetry_entry))
+
+    adaptive_cfg = binding.get("adaptive")
+    if isinstance(adaptive_cfg, dict) and adaptive_cfg.get("enabled") and hid != "native":
+        pipeline = adaptive_cfg.get("pipeline") or list(DEFAULT_ADAPTIVE_PIPELINE)
+        stage = adaptive_cfg.get("stage", "explore")
+        parts.append(
+            f"[ADAPTIVE META-HARNESS: stage={stage} | pipeline={' -> '.join(pipeline)}]"
+        )
+
     if hid != "native":
         spec = resolve_harness_spec(hid, state)
         if spec and spec.get("kernel"):

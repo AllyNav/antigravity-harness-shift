@@ -114,15 +114,21 @@ sequenceDiagram
 4. **Scoped state isolation:** Active harness state is keyed by `conversationId` first, falling back to canonical `cwd` workspace binding, and defaulting to `native`. Switching to Codex in Conversation A does not hijack Conversation B unless you explicitly set a global or workspace default.
 5. **Fail-open resilience:** Every hook catches unexpected I/O or JSON errors and exits cleanly with `{}` so a hook bug can never wedge an Antigravity session.
 
+### Stateful Mid-Trajectory Handoff (`transition`) & Phase-Adaptive Meta-Routing (`adaptive`)
+1. **Context Handoff Boundary (`transition`):** Switching from Harness A → Harness B preserves session telemetry (`modified_files`, `dirty_since_verify`, `transitions`) and stages a one-shot `pending_handoff` banner. `PreInvocation` injects `[HARNESS TRANSITION: A -> B]` right above Harness B's Compact Runtime Kernel on the next model call (explicitly flushing conflicting style/pacing priors from Harness A), then consumes the one-shot banner so subsequent turns stay compact.
+2. **Phase-Adaptive Meta-Routing (`adaptive`):** Configures a 3-stage pipeline (`explore -> implement -> recover`, defaulting to `claude-code -> codex-cli -> devin-swe`). `PostToolUse` advances from `explore` to `implement` upon the first code file mutation (as does `harness_cli.py plan off`), and escalates to `recover` after `N` consecutive verification failures (default `2`), emitting a Context Handoff Boundary at each transition.
+
 ---
 
 ## 4. Directory Map
 
 ```text
 antigravity-harness-shift/
-├── plugin.json                              # Antigravity plugin manifest
+├── plugin.json                              # Antigravity plugin manifest (v1.1.0)
 ├── hooks.json                               # Lifecycle hooks (anti-drift + telemetry + stop gate)
-├── assets/logo.svg                          # Square high-contrast plugin icon
+├── assets/
+│   ├── logo.svg                             # Square high-contrast plugin icon
+│   └── social-banner.png                    # 1280x640 repository social banner
 ├── rules/AGENTS.md                          # Thin (<1.5 KB) routing rule for plugin mode
 ├── skills/harness-shift/
 │   ├── SKILL.md                             # Main progressive-disclosure skill
@@ -137,14 +143,32 @@ antigravity-harness-shift/
 │   ├── examples/
 │   │   └── custom-opencode.md               # Example custom harness (OpenCode)
 │   └── scripts/
-│       └── harness_cli.py                   # Zero-dependency CLI for state & custom harnesses
+│       └── harness_cli.py                   # Zero-dependency CLI for state, transitions & adaptive mode
 ├── hooks/
-│   ├── common.py                            # Shared state, kernel lookup, verification heuristics
-│   ├── pre_invocation.py                    # Per-turn anti-drift kernel injection
+│   ├── common.py                            # Shared state, handoff formatting, kernel lookup, heuristics
+│   ├── pre_invocation.py                    # Per-turn anti-drift kernel + one-shot handoff injection
 │   ├── pre_tool_use.py                      # Optional Plan Mode mutation blocker
-│   ├── post_tool_use.py                     # Edit/verification telemetry tracker
+│   ├── post_tool_use.py                     # Edit/verification telemetry & adaptive stage router
 │   └── stop.py                              # Empirical verification Stop gate
+├── eval/                                    # Controlled 6-condition ablation & Google Colab validation suite
+│   ├── conditions.py                        # C0_native .. C5_adaptive condition slicer
+│   ├── tasks.py                             # Multi-file SWE benchmark tasks with held-out hidden tests
+│   ├── sandbox.py                           # Isolated per-trial temporary git repository sandbox
+│   ├── models.py                            # Gemini, OpenAI-compat/vLLM, and deterministic mock backends
+│   ├── runner.py                            # Trial execution loop with hook simulation
+│   ├── metrics.py                           # Pass@1, RBW, VBS, Churn, Diff Ratio, Drift Delta
+│   ├── report.py                            # JSONL, Markdown, and LaTeX booktabs table generator
+│   ├── run_benchmark.py                     # CLI benchmark runner
+│   └── colab_eval.ipynb                     # One-click Google Colab GPU/API validation notebook
+├── paper/                                   # Overleaf & arXiv-compatible LaTeX research manuscript
+│   ├── main.tex                             # Two-column research paper
+│   ├── references.bib                       # Verified BibTeX bibliography
+│   ├── results/table_ablation.tex           # Placeholder/synced LaTeX ablation table
+│   ├── Makefile                             # Sync eval_results & build PDF
+│   └── README.md                            # Colab -> Overleaf -> arXiv workflow
 ├── scripts/install.sh                       # One-command plugin/skill/workspace installer
 ├── docs/ARCHITECTURE.md                     # This file
-└── tests/test_harness_shift.py              # Automated unit & integration test suite
+└── tests/
+    ├── test_harness_shift.py                # Plugin, CLI, hooks, transitions & adaptive routing tests
+    └── test_eval_suite.py                   # Ablation suite, hidden grading & LaTeX report tests
 ```

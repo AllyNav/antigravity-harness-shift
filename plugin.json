@@ -1,8 +1,8 @@
 {
   "name": "harness-shift",
   "displayName": "Harness Shift",
-  "description": "First-principles cognitive and execution harness emulator for Antigravity: switch on demand to Claude Code, OpenAI Codex CLI, Cursor Agent, Aider, Devin/SWE-Agent, or any custom coding harness with anti-drift hooks.",
-  "version": "1.0.0",
+  "description": "First-principles cognitive and execution harness emulator for Antigravity: switch on demand (or mid-task) between Claude Code, OpenAI Codex CLI, Cursor Agent, Aider, Devin/SWE-Agent, adaptive phase routing, or any custom coding harness with anti-drift hooks.",
+  "version": "1.1.0",
   "author": {
     "name": "AllyNav",
     "url": "https://github.com/AllyNav"

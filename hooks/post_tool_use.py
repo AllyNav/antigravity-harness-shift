@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Antigravity PostToolUse hook: tracks code edits vs verification commands per session."""
+"""Antigravity PostToolUse hook: tracks code edits vs verification + phase-adaptive auto-routing."""
 
 from __future__ import annotations
 
@@ -17,7 +17,6 @@ def _is_code_path(path_str: str) -> bool:
     if not path_str:
         return False
     p = Path(path_str)
-    # Ignore artifact/scratch/state files
     parts_lower = {part.lower() for part in p.parts}
     if "brain" in parts_lower or "harness-shift" in str(p).lower():
         if p.name == "state.json":
@@ -37,14 +36,16 @@ def main() -> None:
 
     try:
         state = common.load_state()
-        binding = common.resolve_active_binding(
+        conv_id = payload.get("conversationId")
+        cwd = payload.get("cwd")
+        binding, scope, scope_key = common.resolve_active_binding_with_ref(
             state,
-            conversation_id=payload.get("conversationId"),
+            conversation_id=conv_id,
             workspace_paths=payload.get("workspacePaths"),
-            cwd=payload.get("cwd"),
+            cwd=cwd,
         )
-        # Fast no-op when native Antigravity is active
-        if common.normalize_id(str(binding.get("harness", "native"))) == "native":
+        active_hid = common.normalize_id(str(binding.get("harness", "native")))
+        if active_hid == "native":
             print("{}")
             return
 
@@ -53,18 +54,11 @@ def main() -> None:
         args = tool_call.get("args") or {}
         error = str(payload.get("error") or "").strip()
 
-        tkey = common.telemetry_key(payload.get("conversationId"), payload.get("cwd"))
-        entry = state.setdefault("telemetry", {}).get(
-            tkey,
-            {
-                "dirty_since_verify": False,
-                "modified_files": [],
-                "last_verify_cmd": "",
-                "updated_at": 0,
-            },
-        )
+        tkey = common.telemetry_key(conv_id, cwd)
+        entry = common.ensure_telemetry_entry(state, tkey)
 
         changed = False
+        code_mutated = False
         if tool_name in ("edit_file", "write_file") and not error:
             target_path = str(args.get("Path", ""))
             if _is_code_path(target_path):
@@ -73,13 +67,71 @@ def main() -> None:
                 if target_path and target_path not in files:
                     files.append(target_path)
                 entry["modified_files"] = files[-20:]
+                code_mutated = True
                 changed = True
 
-        elif tool_name == "run_command" and not error:
+        elif tool_name == "run_command":
             cmd = str(args.get("CommandLine", ""))
             if common.is_verification_command(cmd):
-                entry["dirty_since_verify"] = False
-                entry["last_verify_cmd"] = cmd[:200]
+                if not error:
+                    entry["dirty_since_verify"] = False
+                    entry["consecutive_verify_failures"] = 0
+                    entry["last_verify_cmd"] = cmd[:200]
+                else:
+                    entry["consecutive_verify_failures"] = (
+                        int(entry.get("consecutive_verify_failures", 0)) + 1
+                    )
+                    entry["last_verify_cmd"] = cmd[:200]
+                changed = True
+
+        # --- Phase-Adaptive Meta-Routing ---
+        adaptive_cfg = binding.get("adaptive")
+        if isinstance(adaptive_cfg, dict) and adaptive_cfg.get("enabled") and scope != "none":
+            pipeline = list(adaptive_cfg.get("pipeline") or common.DEFAULT_ADAPTIVE_PIPELINE)
+            while len(pipeline) < 3:
+                pipeline.append(common.DEFAULT_ADAPTIVE_PIPELINE[len(pipeline)])
+            explore_h, implement_h, recover_h = (
+                common.normalize_id(pipeline[0]),
+                common.normalize_id(pipeline[1]),
+                common.normalize_id(pipeline[2]),
+            )
+            escalate_after = max(1, int(adaptive_cfg.get("escalate_after", 2)))
+            stage = str(adaptive_cfg.get("stage", "explore"))
+            failures = int(entry.get("consecutive_verify_failures", 0))
+
+            if code_mutated and stage == "explore" and active_hid != implement_h:
+                binding = dict(binding)
+                adaptive_next = dict(adaptive_cfg)
+                adaptive_next["stage"] = "implement"
+                binding["adaptive"] = adaptive_next
+                common.record_transition(
+                    state,
+                    binding,
+                    tkey,
+                    from_harness=active_hid,
+                    to_harness=implement_h,
+                    reason="Entered implementation phase (first code edit)",
+                )
+                common.write_binding_to_state(state, scope, scope_key, binding)
+                changed = True
+
+            elif failures >= escalate_after and active_hid != recover_h:
+                binding = dict(binding)
+                adaptive_next = dict(adaptive_cfg)
+                adaptive_next["stage"] = "recover"
+                binding["adaptive"] = adaptive_next
+                common.record_transition(
+                    state,
+                    binding,
+                    tkey,
+                    from_harness=active_hid,
+                    to_harness=recover_h,
+                    reason=(
+                        f"{failures} consecutive verification failures — "
+                        "escalating to repro-first root-cause mode"
+                    ),
+                )
+                common.write_binding_to_state(state, scope, scope_key, binding)
                 changed = True
 
         if changed:

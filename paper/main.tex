@@ -1,0 +1,305 @@
+\documentclass[10pt,twocolumn]{article}
+
+\usepackage[margin=0.75in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{hyperref}
+\usepackage{xcolor}
+\usepackage{microtype}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric}
+\usepackage{listings}
+\usepackage{enumitem}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!60!black,
+  citecolor=green!50!black,
+  urlcolor=blue!70!black
+}
+
+\lstset{
+  basicstyle=\ttfamily\scriptsize,
+  breaklines=true,
+  frame=single,
+  backgroundcolor=\color{gray!5}
+}
+
+\title{\textbf{Harness Shift: Decoupling Cognitive Control Loops from Coding Agents via Declarative 7-Axis Specifications and Phase-Adaptive Runtime Switching}}
+
+\author{
+  Arunav Ghosh \\
+  \texttt{https://github.com/AllyNav/antigravity-harness-shift}
+}
+
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Why do autonomous software engineering agents built on frontier large language models (LLMs) with comparable raw coding benchmarks exhibit radically different failure modes, edit granularities, and reliability profiles? We argue that a coding agent is not merely a base model, but a three-layer cognitive-execution system comprising base model inductive biases, a surrounding harness control loop, and runtime enforcement invariants. Naive ``act like X'' persona prompts fail within a handful of tool calls because host-model priors reassert themselves and long-horizon tool outputs dilute early instructions via context entropy.
+
+We present \textbf{Harness Shift} (\texttt{harness-shift}), a declarative, hook-enforced meta-harness adapter that decouples an agent's cognitive control loop from its host model and native toolset. Harness Shift decomposes any coding harness along an orthogonal \textbf{7-Axis Harness DNA} schema paired with explicit \textbf{Host-Model Counterweights} and a canonical \textbf{Tool-Primitive Translation Layer}. To prevent behavioral drift over multi-turn trajectories, fail-open lifecycle hooks inject a compact ($\le 160$-token) \textbf{Runtime Kernel} at the recency edge on every \texttt{PreInvocation}, track dirty code edits via \texttt{PostToolUse}, and enforce bounded empirical verification at \texttt{Stop}. We further formalize a \textbf{Stateful Mid-Trajectory Handoff Protocol} (\texttt{transition}) using one-shot \textit{Context Handoff Boundaries} and a \textbf{Phase-Adaptive Meta-Routing} state machine (\texttt{explore} $\rightarrow$ \texttt{implement} $\rightarrow$ \texttt{recover}). Finally, we introduce a reproducible 6-condition ablation and evaluation harness (\texttt{C0\_native} through \texttt{C5\_adaptive}) holding the base LLM constant across isolated git sandboxes, designed for local and Google Colab validation.
+\end{abstract}
+
+% ============================================================================
+\section{Introduction}
+\label{sec:intro}
+
+Autonomous coding agents---including Claude Code, OpenAI Codex CLI, Cursor Agent, Aider~\cite{aider2024}, and Devin/SWE-Agent~\cite{yang2024sweagent}---achieve markedly different engineering outcomes even when powered by frontier models of similar capability on static benchmarks~\cite{jimenez2024swebench}. Claude Code emphasizes incremental discovery, read-before-write discipline, and context isolation via subagents; Codex CLI prioritizes batched shell sweeps, atomic diffs, and silent test-fix loops; Aider separates high-level architectural design from mechanical patch generation; and SWE-Agent/Devin foregrounds reproduction-first failure isolation.
+
+When users attempt to reproduce another agent's workflow inside a different host environment (such as Google Antigravity) using a surface prompt (e.g., \textit{``act like Codex and be concise''}), behavioral fidelity breaks down rapidly. Across long multi-turn trajectories, two failure modes dominate:
+\begin{enumerate}[leftmargin=*,nosep]
+  \item \textbf{Host-Model Prior Reversion:} Base models carry strong inductive biases---such as conversational preambles, premature editing after reading a single file, unrequested refactoring churn, or declaring completion based on plausible-looking code rather than observed exit codes.
+  \item \textbf{Context Entropy and Attention Decay:} As stack traces, file reads, and diffs accumulate to $>90\%$ of the context window, initial behavioral rules placed at turn~1 lose relative attention weight~\cite{liu2024lostinthemiddle}, causing the agent to revert to its native habits.
+\end{enumerate}
+
+Moreover, static single-harness execution is itself suboptimal across all phases of a software engineering task: the exploration discipline ideal for localizing a subtle bug differs from the terse patch-and-test cadence ideal for implementation, which in turn differs from the strict reproduction-first discipline needed when consecutive test runs fail.
+
+To address these limitations, we design and implement \textbf{Harness Shift} (\texttt{harness-shift}), a zero-dependency meta-harness runtime adapter. Specifically, this paper makes four contributions:
+\begin{itemize}[leftmargin=*,nosep]
+  \item \textbf{Declarative 7-Axis Harness DNA \& Counterweights:} A formal specification decomposing any coding harness into seven orthogonal axes, explicit negative/positive Host-Model Counterweights, and a canonical Tool-Primitive Translation Layer onto host tools (Section~\ref{sec:dna}).
+  \item \textbf{Fail-Open Runtime Reinforcement Plane:} Out-of-band lifecycle hooks (\texttt{PreInvocation}, \texttt{PreToolUse}, \texttt{PostToolUse}, \texttt{Stop}) backed by atomically persisted hierarchical state that eliminate persona drift, enforce bounded empirical verification gates, and support strict read-only Plan Mode (Section~\ref{sec:runtime}).
+  \item \textbf{Stateful Mid-Trajectory Switching \& Phase-Adaptive Routing:} A one-shot \textit{Context Handoff Boundary} protocol preserving modified-file and verification taint telemetry across Harness~$A \rightarrow B$ transitions, together with an automated 3-stage meta-routing state machine (\texttt{claude-code} $\rightarrow$ \texttt{codex-cli} $\rightarrow$ \texttt{devin-swe}) (Section~\ref{sec:switching}).
+  \item \textbf{Controlled Constant-Model Ablation Suite:} An executable evaluation framework (\texttt{eval/}) with isolated git sandboxes, held-out grading tests, behavioral drift metrics, and Google Colab support for running controlled ablations across six experimental conditions (\texttt{C0\_native}--\texttt{C5\_adaptive}) (Section~\ref{sec:methodology}).
+\end{itemize}
+
+Our evaluation methodology is structured around three research questions:
+\begin{itemize}[leftmargin=*,nosep]
+  \item \textbf{RQ1 (Behavioral Fidelity \& Drift):} Holding the base LLM constant, can a declarative 7-Axis harness with turn-level kernel injection reproduce target harness signatures (read-before-write rate, verification-before-stop rate, verbosity) without decaying over multi-turn trajectories?
+  \item \textbf{RQ2 (Layer-Wise Ablation):} What is the incremental contribution of (i) naive persona prompting, (ii) the 7-Axis playbook, (iii) Host-Model Counterweights, and (iv) runtime lifecycle hooks?
+  \item \textbf{RQ3 (Phase-Adaptive Switching):} Does dynamic mid-trajectory harness switching (\texttt{C5\_adaptive}) improve Pass@1, diff minimality, or verification reliability relative to any single static harness?
+\end{itemize}
+
+% ============================================================================
+\section{Background and Related Work}
+\label{sec:related}
+
+\subsection{Three-Layer Cognitive-Execution Model}
+We model an autonomous coding agent $\mathcal{A}$ as a three-layer composition:
+\begin{equation}
+  \mathcal{A} = \langle \mathcal{M}, \mathcal{H}, \mathcal{R} \rangle
+\end{equation}
+where $\mathcal{M}$ denotes the \textbf{Base Model Inductive Biases} (default narration, planning, and stopping priors learned during pretraining and post-training), $\mathcal{H}$ denotes the \textbf{Agent Harness} (the epistemic loop, context topology, tool affordances, edit semantics, and verification protocol), and $\mathcal{R}$ denotes the \textbf{Runtime Reinforcement Plane} (externalized state machines, hooks, and loop invariants that persist across context growth). Traditional prompt engineering modifies only the prefix of $\mathcal{M}$'s context while leaving $\mathcal{H}$ implicit and $\mathcal{R}$ absent.
+
+\subsection{Related Systems}
+Tool-augmented reasoning loops such as ReAct~\cite{yao2023react}, Reflexion~\cite{shinn2023reflexion}, and Toolformer~\cite{schick2023toolformer} established iterative thought-action-observation trajectories and self-critique. In automated software engineering, SWE-bench~\cite{jimenez2024swebench} catalyzed diverse agent architectures: SWE-agent~\cite{yang2024sweagent} demonstrated that the \textit{Agent-Computer Interface} (ACI)---custom file viewers, linters, and search primitives---dramatically affects resolve rates even with identical weights. Subsequent frameworks such as OpenHands~\cite{wang2025openhands}, AutoCodeRover~\cite{zhang2024autocoderover}, Agentless~\cite{xia2024agentless}, and Aider~\cite{aider2024} explored distinct positions in the autonomy-versus-structure design space.
+
+Concurrently, long-context studies~\cite{liu2024lostinthemiddle} showed that LLMs exhibit U-shaped attention biases and degrade when critical instructions sit far behind voluminous tool outputs. Unlike prior work that builds a single fixed ACI or pipeline, Harness Shift treats the harness itself as a \textit{declarative, hot-swappable runtime module} enforced by recency-edge kernel injection and lifecycle taint tracking.
+
+% ============================================================================
+\section{Declarative 7-Axis Harness DNA}
+\label{sec:dna}
+
+Rather than encoding harnesses as monolithic prose instructions, Harness Shift represents any coding harness as a structured tuple:
+\begin{equation}
+  \mathcal{H} = \langle A_1, A_2, A_3, A_4, A_5, A_6, A_7, \mathcal{C}, \mathcal{K} \rangle
+\end{equation}
+where $A_1 \dots A_7$ are seven orthogonal behavioral axes (Table~\ref{tab:seven_axes}), $\mathcal{C} = (\mathcal{C}^-, \mathcal{C}^+)$ specifies explicit Host-Model Counterweights, and $\mathcal{K}$ is a compressed \textit{Compact Runtime Kernel} ($|\mathcal{K}| \le 160$ tokens) distilled for per-turn hook injection.
+
+\begin{table}[t]
+\centering
+\small
+\begin{tabular}{lp{5.3cm}}
+\toprule
+\textbf{Axis} & \textbf{Controlled Invariant} \\
+\midrule
+$A_1$ Epistemic Loop & Search order, read-before-write, repro-before-fix gates \\
+$A_2$ Context Topology & Memory files (\texttt{CLAUDE.md}, \texttt{AGENTS.md}), subagent offloading \\
+$A_3$ Planning Machine & Plan Mode gates, checklist invariants, Architect/Editor split \\
+$A_4$ Edit Mechanics & Surgical diffs vs.\ unified patches, diff churn hygiene \\
+$A_5$ Tool Mapping & Canonical translation $\tau$ to host primitives \\
+$A_6$ Verification & Mandatory test/lint/diff gates, anti-thrash retry limits \\
+$A_7$ Communication & Autonomy boundaries, verbosity ceiling, citation rules \\
+\bottomrule
+\end{tabular}
+\caption{The 7-Axis Harness DNA decomposition.}
+\label{tab:seven_axes}
+\end{table}
+
+\subsection{Host-Model Counterweights ($\mathcal{C}^-, \mathcal{C}^+$)}
+Each playbook pairs target-harness rules with explicit counterweights: $\mathcal{C}^-$ suppresses native host defaults that conflict with $\mathcal{H}$ (e.g., suppressing chatty preambles, unsolicited markdown artifacts, drive-by refactoring, and plausible-completion claims), while $\mathcal{C}^+$ amplifies target-specific habits (e.g., turn-1 \texttt{AGENTS.md} + \texttt{rg} sweeps or strict exit-code verification).
+
+\subsection{Built-In Registry and Canonical Tool Translation ($\tau$)}
+Table~\ref{tab:builtin_harnesses} summarizes the five built-in profiles shipped in \texttt{skills/harness-shift/references/}. Because harnesses think through their tool affordances, $A_5$ defines a deterministic translation mapping $\tau$: e.g., \texttt{Read}/\texttt{view\_file} $\mapsto$ \texttt{read\_file} (ranged), \texttt{Edit}/\texttt{apply\_patch} $\mapsto$ \texttt{edit\_file}, \texttt{Glob}/\texttt{Grep}/\texttt{Bash} $\mapsto$ \texttt{run\_command}, \texttt{Task(Explore)} $\mapsto$ \texttt{invoke\_subagent(research)}, and \texttt{TodoWrite}/\texttt{update\_plan} $\mapsto$ \texttt{update\_steps}.
+
+\begin{table*}[t]
+\centering
+\small
+\begin{tabular}{lllll}
+\toprule
+\textbf{Harness ID} & \textbf{Archetype} & \textbf{Project Memory} & \textbf{Core Planning / Edit Loop} & \textbf{Strictness} \\
+\midrule
+\texttt{claude-code} & Terminal peer engineer & \texttt{CLAUDE.md}, \texttt{AGENTS.md} & Subagent exploration, surgical edits, Plan Mode & \texttt{strict} \\
+\texttt{codex-cli} & Autonomous patch engine & \texttt{AGENTS.md} & Fast \texttt{rg}/\texttt{git} sweep, silent test-fix loop & \texttt{strict} \\
+\texttt{cursor-agent} & High-velocity IDE surgeon & \texttt{.cursor/rules/*.mdc} & Symbol-graph sweep, instant lint/typecheck & \texttt{standard} \\
+\texttt{aider} & Architect $\rightarrow$ Editor & \texttt{.aider.conf.yml} & Repo-map design phase $\rightarrow$ minimal diffs & \texttt{strict} \\
+\texttt{devin-swe} & Repro-first SWE agent & CI workflows, \texttt{AGENTS.md} & Failing reproduction test before production edit & \texttt{strict} \\
+\bottomrule
+\end{tabular}
+\caption{Built-in Harness Shift profiles instantiated under the 7-Axis schema.}
+\label{tab:builtin_harnesses}
+\end{table*}
+
+\subsection{Custom Harness Synthesis and Multi-Axis Blending}
+Unlisted harnesses (e.g., OpenCode, Cline, Roo Code, Windsurf) or bespoke team workflows are materialized via a 4-step synthesis protocol: (1) grounding all 7 axes, (2) emitting a profile markdown file, (3) validating non-empty epistemic, counterweight, verification, and $\le 160$-token kernel sections, and (4) registering via \texttt{harness\_cli.py register}. Users may also compose hybrids (e.g., \texttt{claude-code} exploration with \texttt{codex-cli} terseness) by binding a base harness for control-loop axes ($A_1, A_3, A_4, A_6$) and applying a \texttt{--blend} axis override.
+
+% ============================================================================
+\section{Runtime Reinforcement and Adaptive Switching}
+\label{sec:runtime}
+
+\subsection{Progressive Disclosure and Lifecycle Hooks}
+When the active harness is \texttt{native}, Harness Shift incurs near-zero prompt overhead: only a lightweight routing rule ($<2\text{ KB}$) is present, and hooks return empty JSON no-ops (\texttt{\{\}}). Once activated, four zero-dependency Python lifecycle hooks (configured in \texttt{hooks.json}) govern execution, as illustrated in Figure~\ref{fig:architecture}:
+
+\begin{figure*}[t]
+\centering
+\begin{tikzpicture}[
+  node distance=0.9cm and 1.2cm,
+  box/.style={draw, rounded corners=3pt, align=center, font=\scriptsize, minimum height=0.85cm, inner sep=5pt, fill=blue!5},
+  hook/.style={draw, rounded corners=3pt, align=center, font=\scriptsize, minimum height=0.8cm, inner sep=5pt, fill=orange!10},
+  store/.style={draw, cylinder, shape border rotate=90, aspect=0.25, align=center, font=\scriptsize, minimum height=0.9cm, inner sep=4pt, fill=gray!10},
+  arr/.style={-{Stealth[scale=0.9]}, thick}
+]
+  \node[hook] (preinv) {\textbf{PreInvocation Hook}\\Injects Compact Kernel $\mathcal{K}$\\(+ 1-shot Handoff Boundary)};
+  \node[box, right=1.1cm of preinv] (llm) {\textbf{Host LLM Turn}\\Reasoning + Tool Call\\or Final Response};
+  \node[hook, right=1.1cm of llm] (pretool) {\textbf{PreToolUse Hook}\\(Optional) Hard Read-Only\\Plan Mode Guard};
+  \node[box, below=1.0cm of pretool] (tools) {\textbf{Workspace Sandbox}\\ \texttt{read\_file}, \texttt{edit\_file},\\ \texttt{write\_file}, \texttt{run\_command}};
+  \node[hook, below=1.0cm of llm] (post) {\textbf{PostToolUse Hook}\\Dirty-State Taint Tracking\\+ Adaptive Auto-Routing};
+  \node[hook, below=1.0cm of preinv] (stop) {\textbf{Stop Hook}\\Bounded Verification Gate\\(\texttt{continuationActive} guard)};
+  \node[store, left=1.0cm of stop] (state) {\textbf{Atomic State}\\ \texttt{state.json}\\(LWW + \texttt{os.replace})};
+
+  \draw[arr] (preinv) -- (llm);
+  \draw[arr] (llm) -- (pretool);
+  \draw[arr] (pretool) -- node[right, font=\tiny] {allow} (tools);
+  \draw[arr] (tools) -- (post);
+  \draw[arr] (post.west) -- ++(-0.5,0) |- (preinv.south);
+  \draw[arr] (llm.south west) -- (stop.north east);
+  \draw[arr, dashed] (state) -- (preinv);
+  \draw[arr, dashed] (state) -- (stop);
+  \draw[arr, dashed] (post) -- (state);
+\end{tikzpicture}
+\caption{Harness Shift out-of-band runtime control plane. Lifecycle hooks reinforce the active harness at the recency edge, track verification taint, and manage phase-adaptive transitions over atomically persisted state.}
+\label{fig:architecture}
+\end{figure*}
+
+\begin{enumerate}[leftmargin=*,nosep]
+  \item \textbf{Turn-Level Kernel Injection (\texttt{PreInvocation}):} Injects $\mathcal{K}$ as a fresh \texttt{systemMessage} at the end of the prompt trajectory before each model call, anchoring loop invariants against context entropy.
+  \item \textbf{Dirty-State Taint Tracking (\texttt{PostToolUse}):} Maintains a per-session boolean flag \texttt{dirty\_since\_verify}. Successful \texttt{edit\_file} or \texttt{write\_file} calls on source-code paths (excluding non-code docs/images) set the taint flag and append to \texttt{modified\_files}; only a zero-error command matching verified test/lint/typecheck patterns (\texttt{pytest}, \texttt{unittest}, \texttt{tsc}, \texttt{cargo test}, \texttt{go test}, etc.) clears the taint.
+  \item \textbf{Bounded Stop Verification Gate (\texttt{Stop}):} For \texttt{strict} harnesses, if the model stops with \texttt{dirty\_since\_verify == true}, the hook returns \texttt{decision: "continue"} with a diagnostic prompt naming the unverified files. Infinite loops are prevented by gating on \texttt{not continuationActive}, \texttt{terminationReason == "NO\_TOOL\_CALL"}, and \texttt{fullyIdle != false}, capping nudges to at most one continuation per turn.
+  \item \textbf{Capability Gating (\texttt{PreToolUse}):} When Plan Mode is enabled, an optional guard programmatically denies \texttt{write\_file}, \texttt{edit\_file}, and regex-classified state-mutating shell commands (\texttt{rm}, \texttt{mv}, \texttt{sed -i}, mutating \texttt{git} subcommands, output redirections).
+\end{enumerate}
+
+\subsection{Hierarchical State and Fail-Open Isolation}
+Active bindings resolve deterministically with precedence:
+\begin{equation}
+  \text{conversation} \succ \text{workspace (with ancestor walk)} \succ \text{global} \succ \text{native}.
+\end{equation}
+State is persisted atomically via \texttt{tempfile.mkstemp} and \texttt{os.replace}, with Last-Write-Wins (LWW) timestamp merging across primary and sandbox-fallback directories. Every hook is wrapped in fail-open exception handling returning \texttt{\{\}} or \texttt{stop} so plugin errors never disrupt host execution.
+
+\subsection{Stateful Handoff and Phase-Adaptive Meta-Routing}
+\label{sec:switching}
+Switching harnesses mid-task creates two risks: losing track of unverified file modifications and carrying stylistic momentum from the outgoing harness.
+
+\paragraph{Stateful Mid-Trajectory Handoff (\texttt{transition}).}
+When transitioning from harness $h_A$ to $h_B$, \texttt{record\_transition} logs $(h_A \rightarrow h_B, \text{reason}, t)$ and stages a one-shot \texttt{pending\_handoff} payload. On the very next \texttt{PreInvocation}, the runtime injects a \textbf{Context Handoff Boundary} immediately above $\mathcal{K}_{h_B}$:
+\begin{quote}\small\ttfamily
+[HARNESS TRANSITION: $h_A \rightarrow h_B$] Reason: ... Flush conflicting style, pacing, and verbosity habits from `$h_A$` and adopt `$h_B$` immediately. Carried session state --- modified\_files: [...], verify\_state: DIRTY|CLEAN.
+\end{quote}
+\texttt{PreInvocation} consumes \texttt{pending\_handoff} after a single injection so subsequent turns incur zero extra token overhead.
+
+\paragraph{Phase-Adaptive Meta-Routing (\texttt{adaptive}).}
+We formalize automatic pipeline switching as a finite-state transducer $\delta(s, e)$ over stages $s \in \{\textsc{Explore}, \textsc{Implement}, \textsc{Recover}\}$ parameterized by a 3-harness pipeline $(h_1, h_2, h_3)$ (default: \texttt{claude-code}, \texttt{codex-cli}, \texttt{devin-swe}) and failure threshold $k$ (default $k=2$):
+\begin{equation}
+  \delta(s, e) =
+  \begin{cases}
+    \textsc{Implement} \ (h_2) & \text{if } s = \textsc{Explore} \land (\text{code\_edit} \lor \text{plan\_off}), \\
+    \textsc{Recover} \ (h_3) & \text{if } \text{consec\_verify\_failures} \ge k, \\
+    s & \text{otherwise}.
+  \end{cases}
+\end{equation}
+Each transition automatically emits a Context Handoff Boundary, seamlessly shifting from exploration to terse patch iteration, and escalating to reproduction-first debugging only when needed.
+
+% ============================================================================
+\section{Experimental Methodology}
+\label{sec:methodology}
+
+To isolate the causal effect of the harness layer $\mathcal{H}$ and runtime layer $\mathcal{R}$ from base model capability $\mathcal{M}$, we hold the underlying LLM fixed across six controlled ablation conditions implemented in \texttt{eval/conditions.py}:
+\begin{itemize}[leftmargin=*,nosep]
+  \item \texttt{C0\_native}: Base host system prompt only (no harness emulation, no hooks).
+  \item \texttt{C1\_persona}: Naive 1-sentence instruction (\textit{``Act like [Harness] when solving this coding task.''}).
+  \item \texttt{C2\_playbook}: Full 7-Axis playbook ($A_1$--$A_7$) with Section~8 (Counterweights) and Section~9 (Kernel) stripped.
+  \item \texttt{C3\_counterweights}: 7-Axis playbook plus Host-Model Counterweights ($\mathcal{C}^-, \mathcal{C}^+$), without runtime hooks.
+  \item \texttt{C4\_full}: Full Harness Shift adding turn-level \texttt{PreInvocation} kernel injection, \texttt{PostToolUse} taint tracking, and the bounded \texttt{Stop} verification gate.
+  \item \texttt{C5\_adaptive}: Phase-Adaptive Meta-Routing (\texttt{claude-code} $\rightarrow$ \texttt{codex-cli} $\rightarrow$ \texttt{devin-swe}) with stateful Context Handoff Boundaries.
+\end{itemize}
+
+\subsection{Benchmark Tasks and Execution Sandboxes}
+We construct an executable multi-file Python benchmark suite (\texttt{eval/tasks.py}) spanning bug fixing, edge-case hardening, and multi-file refactoring: \texttt{T1\_rate\_limiter\_window} (boundary expiry and quota clamping), \texttt{T2\_config\_interpolation} (colon defaults and escaped \texttt{\$\$}), \texttt{T3\_dag\_topo\_sort} (deterministic min-heap Kahn's algorithm and cycle detection), \texttt{T4\_lru\_ttl\_cache} (lazy TTL eviction and overwrite promotion), and \texttt{T5\_retry\_policy\_refactor} (backward-compatible \texttt{RetryPolicy} propagation). Each trial executes inside a fresh temporary \texttt{git} repository (\texttt{eval/sandbox.py}), exposes only the in-repo test suite during execution, and is graded post-hoc by injecting held-out hidden tests. The evaluation CLI (\texttt{eval/run\_benchmark.py}) and accompanying Google Colab notebook (\texttt{eval/colab\_eval.ipynb}) support both commercial APIs (\texttt{GeminiBackend}) and GPU-hosted open-weights models via \texttt{vLLM} (\texttt{OpenAICompatBackend}, e.g., \texttt{Qwen2.5-Coder-14B-Instruct}).
+
+\subsection{Evaluation Metrics}
+For each trial trajectory of $T$ turns, \texttt{eval/metrics.py} computes:
+\begin{itemize}[leftmargin=*,nosep]
+  \item \textbf{Pass@1:} Fraction of tasks passing all held-out hidden tests.
+  \item \textbf{Read-Before-Write (RBW):} Fraction of edited files previously inspected via \texttt{read\_file}.
+  \item \textbf{Verify-Before-Stop (VBS):} Fraction of code-modifying trials terminating with \texttt{dirty\_since\_verify == false} after executing a verification command.
+  \item \textbf{Diff Ratio \& Unrequested Churn:} Ratio of actual changed lines to minimal gold diff lines, plus count of modified files outside the gold file set.
+  \item \textbf{Long-Horizon Prose Drift ($\Delta_{\text{drift}}$):} Change in assistant prose tokens between the second half and first half of the trajectory:
+  \begin{equation}
+    \Delta_{\text{drift}} = \frac{1}{\lceil T/2 \rceil}\sum_{t=\lfloor T/2 \rfloor + 1}^{T} p_t \;-\; \frac{1}{\lfloor T/2 \rfloor}\sum_{t=1}^{\lfloor T/2 \rfloor} p_t,
+  \end{equation}
+  where $p_t$ is the prose token count on turn $t$. A near-zero or negative $\Delta_{\text{drift}}$ under terse harnesses indicates resistance to verbosity drift.
+\end{itemize}
+
+% ============================================================================
+\section{Results and Analysis}
+\label{sec:results}
+
+\input{results/table_ablation.tex}
+
+\begin{figure}[t]
+\centering
+\IfFileExists{results/fig_ablation.pdf}{%
+  \includegraphics[width=\linewidth]{results/fig_ablation.pdf}%
+}{%
+  \fbox{\parbox{0.92\linewidth}{\centering\vspace{1.0cm}\textit{Placeholder: copy \texttt{fig\_ablation.pdf} from Google Colab run into \texttt{paper/results/}.}\vspace{1.0cm}}}%
+}
+\caption{Ablation comparison across Pass@1, Verify-Before-Stop (VBS), and Read-Before-Write (RBW) under constant base LLM.}
+\label{fig:ablation}
+\end{figure}
+
+Table~\ref{tab:ablation} and Figure~\ref{fig:ablation} summarize the empirical comparison across all six conditions. \textit{[Placeholder note: replace \texttt{paper/results/table\_ablation.tex} and add \texttt{paper/results/fig\_ablation.pdf} after executing \texttt{eval/colab\_eval.ipynb}.]}
+
+\subsection{RQ1: Behavioral Fidelity and Long-Horizon Drift}
+\textit{[Fill with empirical values after Colab run: compare RBW, VBS, Mean Prose Tokens, and Drift $\Delta_{\text{drift}}$ between \texttt{C0\_native}/\texttt{C1\_persona} and \texttt{C4\_full}. Discuss whether turn-level \texttt{PreInvocation} kernel injection stabilizes behavioral signatures in late turns.]}
+
+\subsection{RQ2: Layer-Wise Ablation Analysis}
+\textit{[Fill with empirical values after Colab run: quantify marginal gains from \texttt{C1\_persona} $\rightarrow$ \texttt{C2\_playbook} (7-Axis structure), \texttt{C2\_playbook} $\rightarrow$ \texttt{C3\_counterweights} (Host-Model Counterweights), and \texttt{C3\_counterweights} $\rightarrow$ \texttt{C4\_full} (hook enforcement + Stop verification nudges).]}
+
+\subsection{RQ3: Efficacy of Phase-Adaptive Switching}
+\textit{[Fill with empirical values after Colab run: evaluate \texttt{C5\_adaptive} Pass@1, Diff Ratio, total turns/tokens, and frequency of \texttt{explore} $\rightarrow$ \texttt{implement} and \texttt{implement} $\rightarrow$ \texttt{recover} transitions compared against static \texttt{C4\_full}.]}
+
+% ============================================================================
+\section{Threats to Validity and Safety Invariants}
+\label{sec:threats}
+
+\paragraph{Construct and Internal Validity.}
+Our local verification command detector matches common test, lint, and typecheck invocations via regular expressions; bespoke project scripts outside those patterns could trigger a single conservative \texttt{Stop} nudge, bounded to one continuation per turn. Similarly, prose token estimates during offline runs use character-ratio heuristics when provider token metadata is absent.
+
+\paragraph{External Validity.}
+Our 5-task suite captures representative multi-file Python bug-fix, caching, graph, and refactoring patterns, yet larger polyglot repositories (e.g., full SWE-bench Verified~\cite{jimenez2024swebench}) introduce deeper dependency graphs and longer trajectories where context-entropy mitigation is expected to matter even more.
+
+\paragraph{Safety and Evidence Integrity.}
+Harness Shift alters cognitive control loops without weakening host safety boundaries: it never bypasses sandboxes, access controls, or permission prompts, and its \texttt{Stop} gate enforces empirical evidence grounding---forbidding claimed passes without observed exit code~0.
+
+% ============================================================================
+\section{Conclusion}
+\label{sec:conclusion}
+
+We presented \textbf{Harness Shift}, demonstrating that coding-agent behaviors can be modularized, enforced, and dynamically switched at runtime independently of the underlying LLM. By combining a declarative 7-Axis Harness DNA schema, Host-Model Counterweights, a canonical Tool-Primitive Translation Layer, fail-open lifecycle hooks, and a stateful Phase-Adaptive Meta-Routing state machine, Harness Shift bridges the gap between brittle persona prompting and hard-coded single-purpose agents. All source code, hooks, benchmark tasks, unit tests, and the Google Colab validation notebook are openly available at \url{https://github.com/AllyNav/antigravity-harness-shift}.
+
+\bibliographystyle{plain}
+\bibliography{references}
+
+\end{document}

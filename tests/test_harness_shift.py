@@ -371,6 +371,119 @@ class HarnessShiftTests(unittest.TestCase):
         self.assertFalse(plugin_dir.exists())
         self.assertFalse(skill_dir.exists())
 
+    def test_stateful_mid_task_transition_and_one_shot_handoff(self) -> None:
+        conv_id = "conv-trans-1"
+        self._run_cli("set", "claude-code", "--conversation", conv_id)
+
+        # Modify a code file under claude-code so session is dirty
+        self._run_hook(
+            "post_tool_use.py",
+            {
+                "conversationId": conv_id,
+                "cwd": str(self.workspace),
+                "toolCall": {
+                    "id": "e1",
+                    "name": "edit_file",
+                    "args": {"Path": str(self.workspace / "service.py")},
+                },
+                "error": "",
+            },
+        )
+
+        # Transition mid-task to codex-cli
+        tr = self._run_cli(
+            "transition",
+            "codex",
+            "--reason",
+            "Switch to fast patch loop",
+            "--conversation",
+            conv_id,
+        )
+        self.assertTrue(tr["ok"])
+        self.assertEqual(tr["from_harness"], "claude-code")
+        self.assertEqual(tr["to_harness"], "codex-cli")
+        self.assertTrue(tr["dirty_since_verify"])
+        self.assertEqual(len(tr["carried_modified_files"]), 1)
+
+        # First PreInvocation injects the Context Handoff Boundary + Codex kernel
+        pre1 = self._run_hook(
+            "pre_invocation.py",
+            {"conversationId": conv_id, "cwd": str(self.workspace)},
+        )
+        msg1 = pre1["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("[HARNESS TRANSITION: claude-code -> codex-cli]", msg1)
+        self.assertIn("service.py", msg1)
+        self.assertIn("DIRTY", msg1)
+        self.assertIn("[HARNESS: codex-cli]", msg1)
+
+        # Second PreInvocation consumes the one-shot boundary and injects only the Codex kernel
+        pre2 = self._run_hook(
+            "pre_invocation.py",
+            {"conversationId": conv_id, "cwd": str(self.workspace)},
+        )
+        msg2 = pre2["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertNotIn("[HARNESS TRANSITION:", msg2)
+        self.assertIn("[HARNESS: codex-cli]", msg2)
+
+    def test_phase_adaptive_meta_routing_pipeline(self) -> None:
+        conv_id = "conv-adaptive-1"
+        ad = self._run_cli("adaptive", "on", "--escalate-after", "2", "--conversation", conv_id)
+        self.assertTrue(ad["adaptive"])
+        self.assertEqual(ad["active_harness"], "claude-code")
+        self.assertEqual(ad["stage"], "explore")
+
+        # 1. First code edit triggers automatic explore -> implement transition (claude-code -> codex-cli)
+        self._run_hook(
+            "post_tool_use.py",
+            {
+                "conversationId": conv_id,
+                "cwd": str(self.workspace),
+                "toolCall": {
+                    "id": "a1",
+                    "name": "edit_file",
+                    "args": {"Path": str(self.workspace / "handler.py")},
+                },
+                "error": "",
+            },
+        )
+        st_impl = self._run_cli("status", "--conversation", conv_id)
+        self.assertEqual(st_impl["harness"], "codex-cli")
+        self.assertEqual(st_impl["adaptive"]["stage"], "implement")
+        self.assertIsNotNone(st_impl["pending_handoff"])
+
+        # Consume handoff via PreInvocation
+        pre_impl = self._run_hook(
+            "pre_invocation.py",
+            {"conversationId": conv_id, "cwd": str(self.workspace)},
+        )
+        self.assertIn(
+            "[HARNESS TRANSITION: claude-code -> codex-cli]",
+            pre_impl["injectSteps"][0]["systemMessage"]["systemMessage"],
+        )
+
+        # 2. Two consecutive failing test runs trigger implement -> recover escalation (codex-cli -> devin-swe)
+        for idx in (1, 2):
+            self._run_hook(
+                "post_tool_use.py",
+                {
+                    "conversationId": conv_id,
+                    "cwd": str(self.workspace),
+                    "toolCall": {
+                        "id": f"fail_{idx}",
+                        "name": "run_command",
+                        "args": {"CommandLine": "pytest -q"},
+                    },
+                    "error": "exit status 1",
+                },
+            )
+
+        st_rec = self._run_cli("status", "--conversation", conv_id)
+        self.assertEqual(st_rec["harness"], "devin-swe")
+        self.assertEqual(st_rec["adaptive"]["stage"], "recover")
+        self.assertEqual(len(st_rec["transitions"]), 2)
+        self.assertEqual(st_rec["transitions"][0]["to_harness"], "codex-cli")
+        self.assertEqual(st_rec["transitions"][1]["to_harness"], "devin-swe")
+
 
 if __name__ == "__main__":
     unittest.main()

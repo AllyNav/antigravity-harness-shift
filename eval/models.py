@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
@@ -45,6 +46,41 @@ class ModelBackend(Protocol):
 
 def _estimate_tokens(text: str) -> int:
     return max(1, len(text) // 4) if text else 0
+
+
+RETRYABLE_HTTP_CODES = {429, 500, 502, 503, 504}
+
+
+def _urlopen_json_with_retry(
+    req: urllib.request.Request, timeout: int, max_retries: int = 4
+) -> Dict[str, Any]:
+    """Execute an HTTP JSON request with exponential backoff on rate limits / transient errors."""
+    last_exc: Optional[Exception] = None
+    for attempt in range(max_retries + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            body_preview = ""
+            try:
+                body_preview = exc.read().decode("utf-8", errors="replace")[:500]
+            except Exception:
+                pass
+            if exc.code in RETRYABLE_HTTP_CODES and attempt < max_retries:
+                delay = 2 ** (attempt + 1)
+                time.sleep(delay)
+                last_exc = RuntimeError(f"HTTP {exc.code}: {body_preview}")
+                continue
+            raise RuntimeError(f"HTTP {exc.code} from {req.full_url}: {body_preview}") from exc
+        except urllib.error.URLError as exc:
+            if attempt < max_retries:
+                delay = 2 ** (attempt + 1)
+                time.sleep(delay)
+                last_exc = exc
+                continue
+            raise RuntimeError(f"Network error calling {req.full_url}: {exc}") from exc
+    assert last_exc is not None
+    raise last_exc
 
 
 class OpenAICompatBackend:
@@ -88,8 +124,7 @@ class OpenAICompatBackend:
             },
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+        data = _urlopen_json_with_retry(req, timeout=self.timeout)
 
         choice = data["choices"][0]["message"]
         content = choice.get("content") or ""
@@ -196,8 +231,7 @@ class GeminiBackend:
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+        data = _urlopen_json_with_retry(req, timeout=self.timeout)
 
         cand = (data.get("candidates") or [{}])[0]
         parts = (cand.get("content") or {}).get("parts") or []

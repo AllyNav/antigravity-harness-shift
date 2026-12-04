@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import sys
 from pathlib import Path
 from typing import List
 
@@ -67,33 +68,60 @@ def main(argv: list[str] | None = None) -> int:
     args = p.parse_args(argv)
 
     tasks = get_tasks(args.tasks)
+    output_dir = Path(args.output_dir)
     trials: List[TrialResult] = []
+    errors: List[str] = []
 
-    for cond in args.conditions:
-        for task in tasks:
-            backend = _build_backend(args)
-            print(f"[eval] Running {cond} | harness={args.harness} | task={task.task_id} ...")
-            res = run_trial(
-                task=task,
-                condition_id=cond,
-                target_harness=args.harness,
-                backend=backend,
-                max_turns=args.max_turns,
-                temperature=args.temperature,
-            )
-            status = "PASS" if res.passed else "FAIL"
-            print(
-                f"       -> {status} | turns={res.total_turns} | diff={res.diff_lines}L | "
-                f"nudges={res.stop_gate_nudges} | transitions={res.harness_transitions}"
-            )
-            trials.append(res)
+    try:
+        for cond in args.conditions:
+            for task in tasks:
+                print(f"[eval] Running {cond} | harness={args.harness} | task={task.task_id} ...")
+                try:
+                    backend = _build_backend(args)
+                    res = run_trial(
+                        task=task,
+                        condition_id=cond,
+                        target_harness=args.harness,
+                        backend=backend,
+                        max_turns=args.max_turns,
+                        temperature=args.temperature,
+                    )
+                except Exception as exc:
+                    msg = f"{cond}/{task.task_id}: {exc}"
+                    errors.append(msg)
+                    print(f"       -> ERROR: {exc}", file=sys.stderr)
+                    continue
+
+                status = "PASS" if res.passed else "FAIL"
+                print(
+                    f"       -> {status} | turns={res.total_turns} | diff={res.diff_lines}L | "
+                    f"nudges={res.stop_gate_nudges} | transitions={res.harness_transitions}"
+                )
+                trials.append(res)
+                # Checkpoint artifacts incrementally so summary.json always reflects completed trials
+                write_eval_artifacts(trials, output_dir)
+    finally:
+        if trials:
+            paths = write_eval_artifacts(trials, output_dir)
+
+    if not trials:
+        print(
+            "[eval] No trials completed successfully; summary.json was not written.",
+            file=sys.stderr,
+        )
+        return 1
 
     summaries = summarize_by_condition(trials)
     print("\n" + render_markdown_table(summaries) + "\n")
-    paths = write_eval_artifacts(trials, Path(args.output_dir))
+    paths = write_eval_artifacts(trials, output_dir)
     print("Artifacts written:")
     for k, v in paths.items():
         print(f"  - {k}: {v}")
+    if errors:
+        print(f"\nCompleted with {len(errors)} trial error(s):", file=sys.stderr)
+        for err in errors:
+            print(f"  - {err}", file=sys.stderr)
+        return 1
     return 0
 
 
